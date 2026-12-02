@@ -1,0 +1,452 @@
+# Reusable workflow: installs each supported client on the runner, installs the calling repo's
+# plugin from its checkout into a throwaway home, checks that a skill is found, and (when the
+# plugin uses an MCP server) runs the README-style MCP setup with a fake key. No credentials or
+# AI model calls. See the README for inputs and what each job checks.
+#
+# Pull requests and pushes use the pinned versions below (callers can override them). Scheduled
+# runs use each client's latest release, to catch upstream changes before users do.
+#
+# Every multi-line step traps errors and names the failing command in an annotation, since job
+# logs need a GitHub sign-in to read.
+name: Client compatibility
+
+on:
+  workflow_call:
+    inputs:
+      plugin-name:
+        description: The plugin's name, as in its manifests.
+        type: string
+        required: true
+      skill:
+        description: A skill the plugin ships (its folder under skills/), checked in every client.
+        type: string
+        required: true
+      mcp-server-name:
+        description: Name users give the MCP server in the README's manual setup.
+        type: string
+        default: ""
+      mcp-url:
+        description: The MCP server's URL. Leave empty if the plugin uses no MCP server.
+        type: string
+        default: ""
+      mcp-fake-authorization:
+        description: Fake Authorization header value used to test the manual MCP setup.
+        type: string
+        default: "Bearer YOUR_API_KEY"
+      clients:
+        description: Space-separated clients to test.
+        type: string
+        default: "claude copilot codex gemini hermes antigravity grok"
+      plugin-repository:
+        description: Plugin repo to test (owner/name). Defaults to the calling repo.
+        type: string
+        default: ""
+      plugin-ref:
+        description: Git ref of the plugin repo to test. Defaults to the triggering commit.
+        type: string
+        default: ""
+      claude-code-version:
+        type: string
+        default: "2.1.311"
+      copilot-cli-version:
+        type: string
+        default: "1.0.119"
+      codex-cli-version:
+        type: string
+        default: "0.173.0"
+      gemini-cli-version:
+        type: string
+        default: "0.72.0"
+      hermes-version:
+        description: A Hermes release tag whose commit is on Hermes's main branch.
+        type: string
+        default: "v0.22.7"
+
+permissions:
+  contents: read
+
+env:
+  PLUGIN: ${{ inputs.plugin-name }}
+  SKILL: ${{ inputs.skill }}
+  MCP_SERVER: ${{ inputs.mcp-server-name }}
+  MCP_URL: ${{ inputs.mcp-url }}
+  FAKE_AUTH: ${{ inputs.mcp-fake-authorization }}
+  PLUGIN_REPOSITORY: ${{ inputs.plugin-repository || github.repository }}
+  PLUGIN_REF: ${{ inputs.plugin-ref }}
+
+jobs:
+  claude:
+    name: Claude Code
+    if: contains(format(' {0} ', inputs.clients), ' claude ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Install Claude Code
+        env:
+          VERSION: ${{ inputs.claude-code-version }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          version="$VERSION"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then version=latest; fi
+          npm install -g "@anthropic-ai/claude-code@$version"
+          claude --version
+      - name: Plugin directory checks
+        run: claude plugin validate . --profile directory --strict
+      - name: Install the plugin
+        env:
+          CLAUDE_CONFIG_DIR: /tmp/claude-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          marketplace=$(jq -r .name .claude-plugin/marketplace.json)
+          id="$PLUGIN@$marketplace"
+          claude plugin install "$PLUGIN" --marketplace "$GITHUB_WORKSPACE" --json </dev/null
+          claude plugin list --json | jq -e --arg id "$id" '.[] | select(.id == $id) | .enabled'
+          if [ -n "$MCP_URL" ]; then
+            claude plugin list --json | jq -e --arg id "$id" --arg server "$MCP_SERVER" --arg url "$MCP_URL" \
+              '.[] | select(.id == $id) | .mcpServers[$server].url == $url'
+          fi
+          claude plugin details "$id" | grep -E "Skills \([0-9]+\) .*$SKILL"
+      - name: Enter credentials the way the install prompt would
+        continue-on-error: true # sensitive values need an OS keyring, which runners may not have
+        env:
+          CLAUDE_CONFIG_DIR: /tmp/claude-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          id="$PLUGIN@$(jq -r .name .claude-plugin/marketplace.json)"
+          values=$(jq -c '(.userConfig // {}) | with_entries(.value = "YOUR_API_KEY")' .claude-plugin/plugin.json)
+          if [ "$values" = "{}" ]; then echo "The plugin declares no userConfig options"; exit 0; fi
+          claude plugin configure "$id" --values-stdin <<<"$values"
+          claude plugin configure "$id" --json
+
+  copilot:
+    name: GitHub Copilot CLI
+    if: contains(format(' {0} ', inputs.clients), ' copilot ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Install Copilot CLI
+        env:
+          VERSION: ${{ inputs.copilot-cli-version }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          version="$VERSION"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then version=latest; fi
+          npm install -g "@github/copilot@$version"
+          copilot --version
+      - name: Install the plugin
+        env:
+          HOME: /tmp/copilot-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          mkdir -p "$HOME"
+          copilot plugin install "$GITHUB_WORKSPACE" </dev/null
+          out=$(copilot plugin list); echo "$out"; grep -q "$PLUGIN" <<<"$out"
+          test -n "$(find "$HOME/.copilot" -path "*/skills/$SKILL/SKILL.md")"
+      - name: README MCP setup
+        if: inputs.mcp-url != ''
+        env:
+          HOME: /tmp/copilot-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          copilot mcp add --transport http --header "Authorization: $FAKE_AUTH" "$MCP_SERVER" "$MCP_URL" </dev/null
+          jq -e --arg server "$MCP_SERVER" --arg url "$MCP_URL" --arg auth "$FAKE_AUTH" \
+            '.mcpServers[$server] | .url == $url and .headers.Authorization == $auth' \
+            "$HOME/.copilot/mcp-config.json"
+
+  codex:
+    name: OpenAI Codex CLI
+    if: contains(format(' {0} ', inputs.clients), ' codex ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CODEX_HOME: /tmp/codex-home
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Install Codex CLI
+        env:
+          VERSION: ${{ inputs.codex-cli-version }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          version="$VERSION"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then version=latest; fi
+          npm install -g "@openai/codex@$version"
+          codex --version
+          mkdir -p "$CODEX_HOME" # Codex requires CODEX_HOME to exist
+      - name: Add the marketplace
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          codex plugin marketplace add "$GITHUB_WORKSPACE" </dev/null
+          out=$(codex plugin marketplace list </dev/null); echo "$out"
+          grep -q "$(jq -r .name .agents/plugins/marketplace.json)" <<<"$out"
+      - name: Install the plugin
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          id="$PLUGIN@$(jq -r .name .agents/plugins/marketplace.json)"
+          cd /tmp # away from the plugin repo, so only the installed plugin is discovered
+          out=$(codex plugin add "$id" --json </dev/null); echo "$out"
+          out=$(codex plugin list --json </dev/null); echo "$out"; grep -q "$PLUGIN" <<<"$out"
+          test -n "$(find "$CODEX_HOME" "$HOME/.codex" -path "*/skills/$SKILL/SKILL.md" 2>/dev/null)"
+      - name: Report MCP servers the plugin brings along
+        # Codex accepts Claude-compatible plugins too. If it ever loads a plugin's .mcp.json, users
+        # get a server whose user_config credential Codex can't fill in.
+        if: inputs.mcp-url != ''
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          cd /tmp
+          out=$(codex mcp list --json </dev/null); echo "$out"
+          if grep -q "$MCP_SERVER" <<<"$out"; then
+            echo "::warning::Codex loaded $MCP_SERVER from the plugin's Claude config before any MCP setup"
+          fi
+      - name: README MCP setup
+        if: inputs.mcp-url != ''
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          cd /tmp
+          printf '[mcp_servers.%s]\nurl = "%s"\nhttp_headers = { "Authorization" = "%s" }\n' \
+            "$MCP_SERVER" "$MCP_URL" "$FAKE_AUTH" >> "$CODEX_HOME/config.toml"
+          out=$(codex mcp get "$MCP_SERVER" --json </dev/null); echo "$out"
+          grep -qF "$MCP_URL" <<<"$out"
+          grep -qF "$FAKE_AUTH" <<<"$out"
+
+  gemini:
+    name: Gemini CLI
+    if: contains(format(' {0} ', inputs.clients), ' gemini ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Install Gemini CLI
+        env:
+          VERSION: ${{ inputs.gemini-cli-version }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          version="$VERSION"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then version=latest; fi
+          npm install -g "@google/gemini-cli@$version"
+          gemini --version
+      - name: Install the extension
+        env:
+          HOME: /tmp/gemini-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          # Gemini asks whether to trust a local folder before installing from it. This home is
+          # throwaway, so switch folder trust off, and answer that one prompt if the setting is
+          # ignored. Only a single "y": any other, unexpected prompt gets no answer and fails.
+          mkdir -p "$HOME/.gemini"
+          echo '{"security": {"folderTrust": {"enabled": false}}}' > "$HOME/.gemini/settings.json"
+          printf 'y\n' | gemini extensions install "$GITHUB_WORKSPACE" --consent
+          # the extension list shows each extension's agent skills; Gemini prints it to stderr
+          out=$(gemini extensions list 2>&1); echo "$out"
+          grep -q "$PLUGIN (" <<<"$out"
+          grep -q "$SKILL" <<<"$out"
+      - name: README MCP setup
+        if: inputs.mcp-url != ''
+        env:
+          HOME: /tmp/gemini-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          gemini mcp add --transport http --scope user --header "Authorization: $FAKE_AUTH" "$MCP_SERVER" "$MCP_URL" </dev/null
+          jq -e --arg server "$MCP_SERVER" --arg url "$MCP_URL" --arg auth "$FAKE_AUTH" \
+            '.mcpServers[$server] | (.httpUrl // .url) == $url and .headers.Authorization == $auth' \
+            "$HOME/.gemini/settings.json"
+
+  hermes:
+    name: Hermes Agent
+    if: contains(format(' {0} ', inputs.clients), ' hermes ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HERMES_HOME: /tmp/hermes-home
+      HERMES_DIR: /tmp/hermes-agent
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - name: Install Hermes Agent
+        # Hermes refuses to be built as a wheel ("distributed via the shell installer, Docker
+        # image, or Nix"), so use its official installer, the way users install it.
+        env:
+          VERSION: ${{ inputs.hermes-version }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          curl -fsSL https://hermes-agent.nousresearch.com/install.sh -o "$RUNNER_TEMP/hermes-install.sh"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            echo "Installing the latest stable Hermes Agent"
+            bash "$RUNNER_TEMP/hermes-install.sh" --non-interactive --skip-browser --skip-computer-use \
+              --channel stable --hermes-home "$HERMES_HOME" --dir "$HERMES_DIR"
+          else
+            commit=$(git ls-remote https://github.com/NousResearch/hermes-agent.git "refs/tags/$VERSION^{}" | cut -f1)
+            echo "Installing Hermes Agent $VERSION ($commit)"
+            bash "$RUNNER_TEMP/hermes-install.sh" --non-interactive --skip-browser --skip-computer-use \
+              --commit "$commit" --hermes-home "$HERMES_HOME" --dir "$HERMES_DIR"
+          fi
+          echo "$HERMES_DIR/.hermes/bin" >> "$GITHUB_PATH"
+      - name: Validate the plugin
+        # Hermes scans every file in the plugin repo, CI included, when users install the plugin,
+        # and blocks community plugins whose verdict isn't "safe". `validate` only warns.
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          hermes plugins validate .
+          report=$(hermes plugins validate . --json)
+          verdict=$(jq -r '.checks[] | select(.name == "security scan") | .detail' <<<"$report")
+          if [ "$verdict" != "safe" ]; then
+            echo "::error::Hermes's install-time scan says $verdict, so users can't install the plugin: $(jq -c '.warnings' <<<"$report")"
+            exit 1
+          fi
+      - name: Install the plugin
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          # pull request checkouts are detached; a branch makes the file:// clone get this commit
+          git checkout -B ci-under-test
+          hermes plugins install "file://$GITHUB_WORKSPACE" --enable </dev/null
+          hermes plugins list --user --json | jq -e --arg name "$PLUGIN" '.[] | select(.name == $name) | .status == "enabled"'
+          hermes plugins doctor "$PLUGIN" --ci
+          # plugin skills register in a session (as <plugin>:<skill>), not in `hermes skills list`.
+          # Run from the install dir: Hermes's root modules import only from there.
+          cd "$HERMES_DIR" && scripts/run-in-hermes-env python3 -c '
+          import os, sys
+          from hermes_cli.plugins import get_plugin_manager
+          manager = get_plugin_manager()
+          manager.discover_and_load()
+          skills = manager.list_plugin_skills(os.environ["PLUGIN"])
+          print("plugin skills:", skills)
+          sys.exit(0 if os.environ["SKILL"] in skills else 1)
+          '
+      - name: README MCP setup
+        if: inputs.mcp-url != ''
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          printf 'mcp_servers:\n  %s:\n    url: "%s"\n    headers:\n      Authorization: "%s"\n' \
+            "$MCP_SERVER" "$MCP_URL" "$FAKE_AUTH" >> "$HERMES_HOME/config.yaml"
+          out=$(hermes mcp list); echo "$out"; grep -q "$MCP_SERVER" <<<"$out"
+
+  antigravity:
+    name: Antigravity CLI
+    if: contains(format(' {0} ', inputs.clients), ' antigravity ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      # HOME is set per step (not per job) so actions/checkout keeps the runner's own home
+      - name: Install Antigravity CLI (latest; the installer has no version pinning)
+        env:
+          HOME: /tmp/antigravity-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          mkdir -p "$HOME"
+          curl -fsSL https://antigravity.google/cli/install.sh -o "$RUNNER_TEMP/agy-install.sh"
+          bash "$RUNNER_TEMP/agy-install.sh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Validate the plugin
+        # not --strict: it would fail on the other tools' manifests in a multi-platform repo
+        env:
+          HOME: /tmp/antigravity-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          agy --version </dev/null
+          agy plugin validate . </dev/null
+      - name: Install the plugin
+        env:
+          HOME: /tmp/antigravity-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          agy plugin install "$GITHUB_WORKSPACE" </dev/null
+          agy plugin list --json </dev/null | tee /dev/stderr | jq -e --arg name "$PLUGIN" --arg skill "$SKILL" \
+            '[.[] | select(.name == $name) | .skills[]? | tostring] | any(test($skill))'
+      - name: README MCP setup
+        if: inputs.mcp-url != ''
+        env:
+          HOME: /tmp/antigravity-home
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          mkdir -p "$HOME/.gemini/config"
+          jq -n --arg server "$MCP_SERVER" --arg url "$MCP_URL" --arg auth "$FAKE_AUTH" \
+            '{mcpServers: {($server): {serverUrl: $url, headers: {Authorization: $auth}}}}' \
+            > "$HOME/.gemini/config/mcp_config.json"
+          out=$(agy mcp list </dev/null); echo "$out"; grep -q "$MCP_SERVER" <<<"$out"
+
+  grok:
+    name: Grok Build CLI
+    if: contains(format(' {0} ', inputs.clients), ' grok ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GROK_HOME: /tmp/grok-home
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - name: Install the grok CLI (latest; the installer has no version pinning)
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          curl -fsSL https://x.ai/cli/install.sh -o "$RUNNER_TEMP/grok-install.sh"
+          bash "$RUNNER_TEMP/grok-install.sh"
+          for dir in "$HOME/.local/bin" "$HOME/.grok/bin" "$GROK_HOME/bin"; do echo "$dir" >> "$GITHUB_PATH"; done
+      - name: Validate the plugin
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          grok --version </dev/null
+          grok plugin validate . </dev/null
+      - name: Install the plugin
+        # Users run `grok plugin install <owner>/<repo>`, which asks them to confirm;
+        # --trust answers that here. It installs enabled.
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          cd /tmp # away from the plugin repo, so only the installed plugin is discovered
+          grok plugin install "$GITHUB_WORKSPACE" --trust </dev/null
+          out=$(grok inspect --json </dev/null); echo "$out"
+          jq -e --arg name "$PLUGIN" '.plugins[] | select(.name == $name) | .enabled' <<<"$out"
+          jq -e --arg skill "$SKILL" '[.skills[] | tostring] | any(test($skill))' <<<"$out"
+      - name: README MCP setup
+        # Grok also reads Claude Code plugins, so a plugin's .mcp.json brings a server whose
+        # user_config credential only Claude Code can fill in. The user's own `grok mcp add` under
+        # the same name replaces it: afterwards there must be exactly one, from the user's config.
+        if: inputs.mcp-url != ''
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          cd /tmp
+          grok mcp add --transport http "$MCP_SERVER" "$MCP_URL" --header "Authorization: $FAKE_AUTH" </dev/null
+          cat "$GROK_HOME/config.toml"
+          grep -qF "$MCP_URL" "$GROK_HOME/config.toml"
+          grep -qF "$FAKE_AUTH" "$GROK_HOME/config.toml"
+          servers=$(jq -c --arg server "$MCP_SERVER" '[.mcpServers[] | select(.name == $server) | {source: .source.type, target}]' \
+            <<<"$(grok inspect --json </dev/null)")
+          expected=$(jq -nc --arg url "$MCP_URL" '[{source: "configToml", target: $url}]')
+          echo "$MCP_SERVER servers: $servers"
+          if [ "$servers" != "$expected" ]; then
+            echo "::error::After the README setup grok should know one $MCP_SERVER, from the user's config: $servers"
+            exit 1
+          fi

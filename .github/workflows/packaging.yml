@@ -1,0 +1,59 @@
+# Reusable workflow: static checks of a plugin repo's per-platform packaging. No credentials or
+# AI model access needed. See the README for what it checks and how to call it.
+name: Packaging
+
+on:
+  workflow_call:
+    inputs:
+      plugin-repository:
+        description: Plugin repo to check (owner/name). Defaults to the calling repo.
+        type: string
+        default: ""
+      plugin-ref:
+        description: Git ref of the plugin repo to check. Defaults to the triggering commit.
+        type: string
+        default: ""
+      check-version-bump:
+        description: On pull requests, require a higher version when skills/ or .mcp.json change.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  packaging:
+    name: Manifests, credentials and skills
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.plugin-repository || github.repository }}
+          ref: ${{ inputs.plugin-ref }}
+          fetch-depth: 0 # the version-bump check compares against the target branch
+      - name: Check out these CI tools
+        # the same commit as this workflow, so the script always matches it
+        uses: actions/checkout@v7
+        with:
+          repository: edamam-llc/edamam-skills-ci
+          ref: ${{ github.job_workflow_sha || 'main' }}
+          path: .ci-tools
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install jsonschema==4.26.0
+      - name: Download official manifest schemas
+        run: |
+          mkdir -p "$RUNNER_TEMP/schemas"
+          curl -fsSL https://agent-plugins.org/schemas/1.0.0/plugin.schema.json -o "$RUNNER_TEMP/schemas/agent-plugins.schema.json"
+          curl -fsSL https://antigravity.google/schemas/v1/plugin.json -o "$RUNNER_TEMP/schemas/antigravity.schema.json"
+      - name: Check packaging
+        env:
+          BUMP: ${{ github.event_name == 'pull_request' && inputs.check-version-bump && inputs.plugin-repository == '' }}
+        run: |
+          if [ "$BUMP" = "true" ]; then
+            python .ci-tools/scripts/check_packaging.py --schemas "$RUNNER_TEMP/schemas" --base "origin/$GITHUB_BASE_REF"
+          else
+            python .ci-tools/scripts/check_packaging.py --schemas "$RUNNER_TEMP/schemas"
+          fi

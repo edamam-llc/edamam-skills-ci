@@ -1,0 +1,39 @@
+# Tests changes to this repo's reusable workflows by running them against a real plugin, before
+# they're tagged for plugin repos to use.
+name: Self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      plugin-ref:
+        description: Branch, tag or commit of edamam-llc/edamam-skills to test against
+        type: string
+        default: ci-packaging-checks
+
+permissions:
+  contents: read
+
+# Until edamam-skills PR #5 merges, its main branch predates this layout (no Codex marketplace
+# file), so test against the PR branch. Once it has merged, change every "ci-packaging-checks" in
+# this file to "main".
+
+jobs:
+  packaging:
+    uses: ./.github/workflows/packaging.yml
+    with:
+      plugin-repository: edamam-llc/edamam-skills
+      plugin-ref: ${{ inputs.plugin-ref || 'ci-packaging-checks' }}
+
+  clients:
+    uses: ./.github/workflows/clients.yml
+    with:
+      plugin-repository: edamam-llc/edamam-skills
+      plugin-ref: ${{ inputs.plugin-ref || 'ci-packaging-checks' }}
+      plugin-name: edamam
+      skill: edamam-barcode-lookup
+      mcp-server-name: edamam-food
+      mcp-url: https://mcp.edamam.com/mcp/food
+      mcp-fake-authorization: "Bearer YOUR_APP_ID:YOUR_APP_KEY"
