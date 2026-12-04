@@ -36,7 +36,7 @@ on:
       clients:
         description: Space-separated clients to test.
         type: string
-        default: "claude copilot codex gemini hermes antigravity grok"
+        default: "claude copilot codex gemini hermes antigravity grok openclaw"
       plugin-repository:
         description: Plugin repo to test (owner/name). Defaults to the calling repo.
         type: string
@@ -61,6 +61,9 @@ on:
         description: A Hermes release tag whose commit is on Hermes's main branch.
         type: string
         default: "v0.22.7"
+      openclaw-version:
+        type: string
+        default: "2026.12.2"
 
 permissions:
   contents: read
@@ -450,3 +453,64 @@ jobs:
             echo "::error::After the README setup grok should know one $MCP_SERVER, from the user's config: $servers"
             exit 1
           fi
+
+  openclaw:
+    name: OpenClaw
+    if: contains(format(' {0} ', inputs.clients), ' openclaw ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true # trial: it gates merges once it has passed reliably
+    env:
+      OPENCLAW_STATE_DIR: /tmp/openclaw-home
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ env.PLUGIN_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # OpenClaw needs Node 24
+      - name: Install OpenClaw
+        env:
+          VERSION: ${{ inputs.openclaw-version }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          version="$VERSION"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then version=latest; fi
+          npm install -g "openclaw@$version"
+          openclaw --version
+      - name: Install the plugin
+        # Users install through the Claude marketplace (`--marketplace <owner>/<repo>`): a git
+        # install needs a package.json. --force and --accept-capabilities answer the trust and
+        # capability prompts users see. Marketplace installs start disabled.
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          cd /tmp # away from the plugin repo, so only the installed plugin is discovered
+          openclaw plugins install "$PLUGIN" --marketplace "$GITHUB_WORKSPACE" --force --accept-capabilities </dev/null
+          openclaw plugins enable "$PLUGIN" </dev/null
+          out=$(openclaw plugins inspect "$PLUGIN" --json </dev/null)
+          jq -c '.plugin | {id, enabled, status, format, bundleFormat}' <<<"$out"
+          jq -e '.plugin | .enabled and .status == "loaded"' <<<"$out"
+          openclaw skills list --json </dev/null | jq -e --arg skill "$SKILL" \
+            '[.. | objects | select(.name? == $skill)] | any(.eligible)'
+      - name: README MCP setup
+        # OpenClaw also loads the plugin's .mcp.json, whose user_config credential only Claude Code
+        # can fill in, so the plugin brings a server that can't sign in. The user's own
+        # `openclaw mcp add` under the same name replaces it, but no command shows the merged
+        # servers, so check that the plugin's server names are all ones the README replaces.
+        if: inputs.mcp-url != ''
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          cd /tmp
+          bundled=$(openclaw plugins inspect "$PLUGIN" --json </dev/null | jq -c '[.mcpServers[]?.name]')
+          echo "MCP servers the plugin brings: $bundled"
+          if jq -e --arg server "$MCP_SERVER" 'any(. != $server)' <<<"$bundled" >/dev/null; then
+            echo "::error::The plugin brings MCP servers the README's $MCP_SERVER setup doesn't replace: $bundled"
+            exit 1
+          fi
+          openclaw mcp add "$MCP_SERVER" --no-probe --url "$MCP_URL" --transport streamable-http \
+            --header "Authorization=$FAKE_AUTH" </dev/null
+          jq -e --arg server "$MCP_SERVER" --arg url "$MCP_URL" --arg auth "$FAKE_AUTH" \
+            '.mcp.servers[$server] | .url == $url and .transport == "streamable-http" and .headers.Authorization == $auth' \
+            "$OPENCLAW_STATE_DIR/openclaw.json"
+          openclaw mcp doctor "$MCP_SERVER" --json </dev/null | jq -e '.ok'

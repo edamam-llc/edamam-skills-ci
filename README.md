@@ -48,7 +48,7 @@ One shared `skills/` folder, wrapped by a small manifest per platform:
 | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.mcp.json` | Claude Code |
 | `plugin.json` ([Agent Plugins](https://agent-plugins.org)) | GitHub Copilot, OpenAI Codex & ChatGPT, Kiro, Hermes |
 | `.agents/plugins/marketplace.json` | OpenAI Codex & ChatGPT marketplace |
-| `.cursor-plugin/plugin.json` | Grok Build (formerly Cursor) |
+| `.cursor-plugin/plugin.json` | Grok Build (formerly Cursor), OpenClaw (installed through the Claude marketplace) |
 | `.antigravity-plugin/plugin.json` | Antigravity |
 | `gemini-extension.json` | Gemini CLI |
 
@@ -93,6 +93,7 @@ key:
 | Hermes Agent | official installer, install-time security scan must be "safe", install, skill registered, MCP config |
 | Antigravity CLI | validate, install, skill listed, `mcp_config.json` setup |
 | Grok Build CLI | validate, install, skill present, the user's `grok mcp add` replaces the server grok picks up from the Claude config |
+| OpenClaw | marketplace install, enabled, skill eligible, the plugin brings no MCP server the user's `openclaw mcp add` doesn't replace, MCP config (non-blocking: on trial) |
 
 Inputs:
 
@@ -102,8 +103,8 @@ Inputs:
 | `skill` | required | A skill folder under `skills/` to look for in every client |
 | `mcp-server-name`, `mcp-url` | empty | The MCP server users add manually; leave empty to skip the MCP checks |
 | `mcp-fake-authorization` | `Bearer YOUR_API_KEY` | Fake header value for the MCP checks |
-| `clients` | all seven | Space-separated subset: `claude copilot codex gemini hermes antigravity grok` |
-| `claude-code-version`, `copilot-cli-version`, `codex-cli-version`, `gemini-cli-version`, `hermes-version` | current pins | Versions for pull requests and pushes; scheduled runs use each client's latest release |
+| `clients` | all eight | Space-separated subset: `claude copilot codex gemini hermes antigravity grok openclaw` |
+| `claude-code-version`, `copilot-cli-version`, `codex-cli-version`, `gemini-cli-version`, `hermes-version`, `openclaw-version` | current pins | Versions for pull requests and pushes; scheduled runs use each client's latest release |
 | `plugin-repository`, `plugin-ref` | the calling repo and commit | Test another repo or ref (used by the self-test) |
 
 Antigravity and Grok always use their latest release: their installers can't pin a version.
