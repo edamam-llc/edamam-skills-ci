@@ -33,3 +33,13 @@ jobs:
       mcp-server-name: edamam-food
       mcp-url: https://mcp.edamam.com/mcp/food
       mcp-fake-authorization: "Bearer YOUR_APP_ID:YOUR_APP_KEY"
+
+  mcp:
+    uses: ./.github/workflows/mcp-contract.yml
+    secrets: inherit
+    with:
+      mcp-url: https://mcp.edamam.com/mcp/food
+      tool: get_food_nutrition
+      arguments: '{"queries": ["049000042566"]}'
+      expect: '.[0].status == "ok" and .[0].macronutrients.calories_kcal > 0'
+      mcp-fake-authorization: "Bearer YOUR_APP_ID:YOUR_APP_KEY"

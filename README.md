@@ -35,6 +35,14 @@ jobs:
       mcp-server-name: my-server        # omit these three if the plugin uses no MCP server
       mcp-url: https://example.com/mcp
       mcp-fake-authorization: "Bearer YOUR_API_KEY"
+  mcp:                                  # omit if the plugin uses no MCP server
+    uses: edamam-llc/edamam-skills-ci/.github/workflows/mcp-contract.yml@v1
+    secrets: inherit
+    with:
+      mcp-url: https://example.com/mcp
+      tool: my_tool
+      arguments: '{"query": "example"}'
+      expect: '.status == "ok"'
 ```
 
 Reference a tag (`@v1`), not `@main`, so changes here reach plugin repos only when you move the tag.
@@ -109,9 +117,34 @@ Inputs:
 
 Antigravity and Grok always use their latest release: their installers can't pin a version.
 
+## `mcp-contract.yml`
+
+Calls the plugin's MCP server directly, the way its skills do, with a real key and no AI model.
+Install checks can't see a server change that breaks a skill; this catches three kinds:
+
+- **The tool's arguments:** the server still has the tool, and the call the skills make still fits
+  its input schema (every required argument given, none it doesn't know).
+- **A real call:** with the real key, the call succeeds and its result meets the `expect` condition.
+- **A fake key:** the same call with `mcp-fake-authorization` is refused.
+
+| Input | Default | |
+| --- | --- | --- |
+| `mcp-url` | required | The MCP server's URL |
+| `tool` | required | The tool the skills call |
+| `arguments` | required | JSON arguments for a call that should succeed, as the skills make it |
+| `expect` | required | A `jq` condition on the tool's result (its JSON text content). Check stable facts, such as a status or a value above zero, not exact numbers that can change |
+| `mcp-fake-authorization` | `Bearer YOUR_API_KEY` | Fake header value the server must refuse |
+
+It needs a real key in a secret named **`MCP_AUTHORIZATION`**, holding the full `Authorization`
+header value (for Edamam, `Bearer APP_ID:APP_KEY`). Use a key made for CI, and set the secret on
+the organization, so both the plugin repo and this one (for its self-test) can read it. Callers pass
+it with `secrets: inherit`: writing the secret's name into the plugin repo's `ci.yml` would put a
+dollar-brace placeholder there, which the packaging check rejects. Pull requests from forks get no
+secrets, so they run only the fake-key check; other runs fail without the secret.
+
 ## Changing these workflows
 
-`self-test.yml` runs both workflows against edamam-skills on every pull request and push here, and
+`self-test.yml` runs these workflows against edamam-skills on every pull request and push here, and
 can be run by hand against any of its branches. When a change is green, tag it (`v1.x.y`) and move
 the `v1` tag to it; plugin repos pick it up on their next run.
 

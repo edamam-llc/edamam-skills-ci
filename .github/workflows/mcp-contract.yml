@@ -1,0 +1,140 @@
+# Reusable workflow: calls the plugin's MCP server directly, with a real key, the way its skills
+# do. Install checks can't see a server change that breaks a skill (a renamed tool, a new required
+# argument, a different result); this does. No AI model calls. See the README for the inputs and
+# the secret it needs.
+#
+# Every multi-line step traps errors and names the failing command in an annotation, since job
+# logs need a GitHub sign-in to read.
+name: MCP contract
+
+on:
+  workflow_call:
+    inputs:
+      mcp-url:
+        description: The MCP server's URL.
+        type: string
+        required: true
+      tool:
+        description: The tool the plugin's skills call.
+        type: string
+        required: true
+      arguments:
+        description: JSON arguments for a call that should succeed, as the skills make it.
+        type: string
+        required: true
+      expect:
+        description: jq condition that must hold for the tool's result (its JSON text content).
+        type: string
+        required: true
+      mcp-fake-authorization:
+        description: Fake Authorization header value, which the server must refuse.
+        type: string
+        default: "Bearer YOUR_API_KEY"
+    secrets:
+      MCP_AUTHORIZATION:
+        description: A real Authorization header value for the server.
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  MCP_URL: ${{ inputs.mcp-url }}
+  TOOL: ${{ inputs.tool }}
+  ARGUMENTS: ${{ inputs.arguments }}
+  EXPECT: ${{ inputs.expect }}
+  FAKE_AUTH: ${{ inputs.mcp-fake-authorization }}
+
+jobs:
+  contract:
+    name: MCP tool contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up the MCP client
+        id: setup
+        env:
+          MCP_AUTHORIZATION: ${{ secrets.MCP_AUTHORIZATION }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          # mcp <authorization> <method> <params>: one request in a fresh session. Sets MCP_STATUS
+          # (the HTTP status) and MCP_RESPONSE (the JSON-RPC response, from JSON or SSE).
+          cat > "$RUNNER_TEMP/mcp.sh" <<'EOF'
+          mcp() {
+            local auth=$1 method=$2 params=$3 session body
+            local base=(-sS --max-time 120 -X POST "$MCP_URL" -H "Authorization: $auth"
+              -H "Accept: application/json, text/event-stream" -H "Content-Type: application/json")
+            session=$(curl "${base[@]}" -D - -o /dev/null \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"edamam-skills-ci","version":"1"}}}' \
+              | tr -d '\r' | sed -n 's/^mcp-session-id: *//Ip')
+            [ -n "$session" ] && base+=(-H "Mcp-Session-Id: $session")
+            curl "${base[@]}" -o /dev/null -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+            body=$(curl "${base[@]}" -w '\n%{http_code}' \
+              -d "$(jq -nc --arg method "$method" --argjson params "$params" '{jsonrpc: "2.0", id: 2, $method, $params}')")
+            MCP_STATUS=$(tail -n 1 <<<"$body")
+            body=$(sed '$d' <<<"$body")
+            if grep -q '^data:' <<<"$body"; then body=$(sed -n 's/^data: *//p' <<<"$body"); fi
+            MCP_RESPONSE=$(jq -c 'select(.id? == 2)' <<<"$body" 2>/dev/null || true)
+          }
+          EOF
+          if [ -n "$MCP_AUTHORIZATION" ]; then
+            echo "authorized=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ "$FROM_FORK" = "true" ]; then
+            echo "::notice::Pull requests from forks get no secrets, so only the fake-key check runs"
+          else
+            echo "::error::Add a secret named MCP_AUTHORIZATION (a real Authorization header value) and pass it with secrets: inherit"
+            exit 1
+          fi
+      - name: The tool takes the skills' arguments
+        if: steps.setup.outputs.authorized == 'true'
+        env:
+          MCP_AUTHORIZATION: ${{ secrets.MCP_AUTHORIZATION }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          source "$RUNNER_TEMP/mcp.sh"
+          mcp "$MCP_AUTHORIZATION" tools/list '{}'
+          if [ "$MCP_STATUS" != 200 ] || [ -z "$MCP_RESPONSE" ]; then
+            echo "::error::tools/list failed with HTTP $MCP_STATUS: $MCP_RESPONSE"
+            exit 1
+          fi
+          tool=$(jq -c --arg tool "$TOOL" '.result.tools[]? | select(.name == $tool)' <<<"$MCP_RESPONSE")
+          if [ -z "$tool" ]; then
+            echo "::error::The server has no $TOOL tool; it has $(jq -c '[.result.tools[]?.name]' <<<"$MCP_RESPONSE")"
+            exit 1
+          fi
+          jq '.inputSchema' <<<"$tool"
+          missing=$(jq -c --argjson args "$ARGUMENTS" '(.inputSchema.required // []) - ($args | keys)' <<<"$tool")
+          unknown=$(jq -c --argjson args "$ARGUMENTS" '($args | keys) - (.inputSchema.properties // {} | keys)' <<<"$tool")
+          if [ "$missing" != "[]" ] || [ "$unknown" != "[]" ]; then
+            echo "::error::$TOOL's arguments changed: it now requires $missing, and doesn't know $unknown"
+            exit 1
+          fi
+      - name: A real call succeeds
+        if: steps.setup.outputs.authorized == 'true'
+        env:
+          MCP_AUTHORIZATION: ${{ secrets.MCP_AUTHORIZATION }}
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          source "$RUNNER_TEMP/mcp.sh"
+          mcp "$MCP_AUTHORIZATION" tools/call "$(jq -nc --arg name "$TOOL" --argjson arguments "$ARGUMENTS" '{$name, $arguments}')"
+          if [ "$MCP_STATUS" != 200 ] || [ -z "$MCP_RESPONSE" ] || jq -e '.error or .result.isError' <<<"$MCP_RESPONSE" >/dev/null; then
+            echo "::error::$TOOL failed with HTTP $MCP_STATUS: $(jq -c '.error // .result.content' <<<"$MCP_RESPONSE" 2>/dev/null || echo "$MCP_RESPONSE")"
+            exit 1
+          fi
+          result=$(jq -r '.result.content[0].text' <<<"$MCP_RESPONSE")
+          jq . <<<"$result" | head -c 4000; echo
+          if ! jq -e "$EXPECT" <<<"$result" >/dev/null; then
+            echo "::error::$TOOL's result doesn't meet the expectation: $EXPECT"
+            exit 1
+          fi
+      - name: A fake key is refused
+        run: |
+          trap 'echo "::error::Failed: $BASH_COMMAND"' ERR
+          source "$RUNNER_TEMP/mcp.sh"
+          mcp "$FAKE_AUTH" tools/call "$(jq -nc --arg name "$TOOL" --argjson arguments "$ARGUMENTS" '{$name, $arguments}')"
+          echo "HTTP $MCP_STATUS: $(jq -c '.error // .result.content' <<<"$MCP_RESPONSE" 2>/dev/null || echo "$MCP_RESPONSE")"
+          if [ "$MCP_STATUS" = 200 ] && ! jq -e '.error or .result.isError' <<<"$MCP_RESPONSE" >/dev/null; then
+            echo "::error::$TOOL answered a call made with a fake key"
+            exit 1
+          fi
